@@ -1,0 +1,1 @@
+/Users/minhhozhang/Downloads/MilYan-Music-iOS/MilYan-Music-iOS-main/milyan-core/target/aarch64-apple-ios/release/libmilyan_core.a: /Users/minhhozhang/Downloads/MilYan-Music-iOS/MilYan-Music-iOS-main/milyan-core/src/lib.rs

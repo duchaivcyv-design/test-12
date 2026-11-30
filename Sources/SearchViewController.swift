@@ -1,0 +1,559 @@
+import UIKit
+
+/// Tab "Tìm kiếm": ô tìm + kết quả; khi chưa tìm thì hiện các lần tìm gần đây.
+final class SearchViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate {
+    private enum Mode {
+        case recents
+        case suggestions
+        case results
+    }
+
+    private let searchBar = UISearchBar()
+    /// Hàng chip thể loại/danh sách nhanh dưới ô tìm kiếm (thay bộ chọn nguồn cũ).
+    private let chipsScroll = UIScrollView()
+    private let tableView = UITableView(frame: .zero, style: .grouped)
+    private let messageLabel = UILabel()
+    private let spinner = UIActivityIndicatorView(style: Theme.spinnerStyle())
+    private var songs: [Song] = []
+    /// Các bài trong kết quả có bản nhạc xúc giác của Apple (Music Haptics).
+    private var hapticsSongs: [Song] = []
+    /// Các bài trong kết quả của nghệ sĩ trẻ (mục "Nhạc trẻ").
+    private var youngSongs: [Song] = []
+    /// true = chỉ hiện mục Music Haptics (chip "Nhạc rung").
+    private var hapticsOnly = false
+    private var hapticsToken = 0
+    private var mode: Mode = .recents
+    private var searchToken = 0
+    private var suggestions: [String] = []
+    private var suggestToken = 0
+    /// Từ khoá được đặt sẵn (ví dụ từ màn Danh mục): chạy tìm kiếm ngay sau khi dựng xong.
+    var pendingQuery: String?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = L("Tìm kiếm")
+        view.backgroundColor = Theme.background
+
+        searchBar.placeholder = L("Bài hát, nghệ sĩ")
+        searchBar.searchBarStyle = .minimal
+        searchBar.autocapitalizationType = .none
+        searchBar.returnKeyType = .search
+        searchBar.delegate = self
+        searchBar.frame = CGRect(x: 0, y: 0, width: 320, height: 56)
+        Theme.style(searchBar: searchBar)
+        // Bỏ nút × xoá chữ trong ô — tránh trùng với nút "Xoá" của mục Tìm gần đây.
+        searchBar.setImage(UIImage(), for: .clear, state: .normal)
+
+        tableView.translatesAutoresizingMaskIntoConstraints = false
+        tableView.backgroundColor = Theme.background
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.register(SongCell.self, forCellReuseIdentifier: SongCell.reuseId)
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "recent")
+        tableView.separatorStyle = .none
+        tableView.keyboardDismissMode = .onDrag
+        // Header style Apple Music: searchBar + chips dưới, không liquid glass
+        let header = UIView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        searchBar.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(searchBar)
+        // Chips dưới searchBar
+        chipsScroll.translatesAutoresizingMaskIntoConstraints = false
+        chipsScroll.showsHorizontalScrollIndicator = false
+        header.addSubview(chipsScroll)
+        buildChipsInto(chipsScroll)
+        NSLayoutConstraint.activate([
+            searchBar.topAnchor.constraint(equalTo: header.topAnchor, constant: 8),
+            searchBar.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            searchBar.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
+            searchBar.heightAnchor.constraint(equalToConstant: 52),
+            chipsScroll.topAnchor.constraint(equalTo: searchBar.bottomAnchor, constant: 12),
+            chipsScroll.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+            chipsScroll.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+            chipsScroll.heightAnchor.constraint(equalToConstant: 32),
+            header.bottomAnchor.constraint(equalTo: chipsScroll.bottomAnchor, constant: 8)
+        ])
+        header.layoutIfNeeded()
+        tableView.tableHeaderView = header
+        tableView.tableFooterView = UIView()
+        tableView.estimatedSectionHeaderHeight = 0
+        tableView.estimatedSectionFooterHeight = 0
+        view.addSubview(tableView)
+
+        messageLabel.translatesAutoresizingMaskIntoConstraints = false
+        messageLabel.numberOfLines = 0
+        messageLabel.textAlignment = .center
+        messageLabel.font = Theme.regular(15)
+        messageLabel.textColor = Theme.secondaryText
+        view.addSubview(messageLabel)
+
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.hidesWhenStopped = true
+        view.addSubview(spinner)
+
+        NSLayoutConstraint.activate([
+            tableView.topAnchor.constraint(equalTo: view.topAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            messageLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            messageLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 40),
+            messageLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 32),
+            messageLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -32),
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.bottomAnchor.constraint(equalTo: messageLabel.topAnchor, constant: -12)
+        ])
+
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshRows), name: .playerStateChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshRows), name: .libraryChanged, object: nil)
+        if let query = pendingQuery {
+            pendingQuery = nil
+            searchBar.text = query
+            runSearch(query)
+        } else {
+            showRecents()
+        }
+    }
+
+    @objc private func refreshRows() {
+        if mode == .results { tableView.reloadData() }
+    }
+
+    private func showRecents() {
+        mode = .recents
+        songs = []
+        messageLabel.text = AppSettings.recentSearches.isEmpty ? L("Nhập tên bài hát hoặc nghệ sĩ rồi bấm Tìm.") : nil
+        tableView.reloadData()
+    }
+
+    /// Chip đầu tiên = tất cả kết quả; "Nhạc trẻ" lọc theo nghệ sĩ trẻ; "Nhạc rung" chỉ hiện bài có Music Haptics.
+    private let chipTitles = [L("Tất cả"), L("Nhạc trẻ"), L("Nhạc rung"), L("Nhạc Trung"), "K-pop", L("Ballad"), "US-UK", "EDM", L("Rock"), L("Nhạc phim"), L("Acoustic"), L("Rap")]
+
+    /// Hàng chip thể loại/danh sách: chạm là tìm luôn — thay bộ chọn nguồn cũ.
+    private func buildChipsInto(_ scrollView: UIScrollView) {
+        let titles = chipTitles
+        scrollView.alwaysBounceHorizontal = true
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: scrollView.topAnchor),
+            row.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor, constant: 16),
+            row.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor, constant: -16),
+            row.heightAnchor.constraint(equalTo: scrollView.heightAnchor)
+        ])
+        for (i, t) in titles.enumerated() {
+            let b = UIButton(type: .system)
+            b.setTitle(t, for: .normal)
+            b.titleLabel?.font = Theme.bold(13)
+            b.setTitleColor(i == 0 ? .white : Theme.primaryText, for: .normal)
+            b.backgroundColor = i == 0 ? Theme.accent : Theme.chip
+            b.layer.cornerRadius = 15
+            b.contentEdgeInsets = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
+            b.tag = i
+            b.addTarget(self, action: #selector(chipTapped(_:)), for: .touchUpInside)
+            row.addArrangedSubview(b)
+        }
+    }
+
+    @objc private func chipTapped(_ sender: UIButton) {
+        guard sender.tag < chipTitles.count else { return }
+        Haptics.tap()
+        if sender.tag == 2 {
+            // Chip "Nhạc rung": chỉ hiện các bài có bản nhạc xúc giác của Apple.
+            hapticsOnly = true
+            let query = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if query.isEmpty {
+                mode = .recents
+                hapticsSongs = []
+                messageLabel.text = L("Nhập tên bài hát hoặc nghệ sĩ rồi chạm lại “Nhạc rung”.")
+                tableView.reloadData()
+                return
+            }
+            runSearch(query)
+            return
+        }
+        hapticsOnly = false
+        if sender.tag == 0 {
+            // "Tất cả": tìm theo nội dung đang gõ (hoặc truy vấn rộng nếu ô trống).
+            let query = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            runSearch(query.isEmpty ? L("nhạc hay") : query)
+            return
+        }
+        searchBar.text = chipTitles[sender.tag]
+        runSearch(chipTitles[sender.tag])
+    }
+
+    // MARK: - Tìm kiếm
+
+    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        searchBar.resignFirstResponder()
+        let query = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        runSearch(query)
+    }
+
+    func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+        let text = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        suggestToken += 1
+        if text.isEmpty {
+            searchToken += 1
+            spinner.stopAnimating()
+            showRecents()
+            return
+        }
+        let token = suggestToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            guard let self = self, token == self.suggestToken else { return }
+            InnerTube.shared.suggestions(text) { [weak self] list in
+                guard let self = self, token == self.suggestToken, !list.isEmpty else { return }
+                // Chỉ hiện gợi ý khi chưa chuyển sang kết quả cho đúng nội dung đang gõ.
+                self.searchToken += 1
+                self.spinner.stopAnimating()
+                self.mode = .suggestions
+                self.songs = []
+                self.suggestions = list
+                self.messageLabel.text = nil
+                self.tableView.reloadData()
+            }
+        }
+    }
+
+    private func runSearch(_ query: String) {
+        guard !query.isEmpty else { return }
+        var recents = AppSettings.recentSearches.filter { $0.lowercased() != query.lowercased() }
+        recents.insert(query, at: 0)
+        AppSettings.recentSearches = recents
+
+        suggestToken += 1
+        searchToken += 1
+        hapticsToken += 1
+        let token = searchToken
+        let htoken = hapticsToken
+        mode = .results
+        songs = []
+        hapticsSongs = []
+        youngSongs = []
+        tableView.reloadData()
+        messageLabel.text = nil
+        spinner.startAnimating()
+        let completion: (Result<[Song], Error>) -> Void = { [weak self] result in
+            guard let self = self, token == self.searchToken else { return }
+            self.spinner.stopAnimating()
+            switch result {
+            case .success(let found):
+                self.songs = found
+                self.youngSongs = HomeFeed.clean(found, requireYoung: true)
+                self.tableView.reloadData()
+                self.tableView.animateRowsIn()
+                self.probeHaptics(token: htoken)
+                self.searchOriginalVersion(query, token: token)
+                if self.hapticsOnly {
+                    self.messageLabel.text = L("Đang kiểm tra bài nào có rung theo nhạc…")
+                } else {
+                    self.messageLabel.text = found.isEmpty ? Lf("Không tìm thấy kết quả cho \"%@\".", query) : nil
+                }
+            case .failure(let error):
+                self.songs = []
+                self.tableView.reloadData()
+                self.messageLabel.text = Lf("Lỗi tìm kiếm:\n%@", error.localizedDescription)
+            }
+        }
+        switch AppSettings.searchSource {
+        case .youtube:
+            InnerTube.shared.search(query, completion: completion)
+        case .deezer:
+            DeezerProvider.shared.search(query, completion: completion)
+        case .tidal:
+            TidalProvider.shared.search(query, completion: completion)
+        }
+    }
+
+    /// Gõ tên bài tiếng Việt → dịch sang tiếng Trung rồi tìm bản gốc (vd "biển hoa" → 《》 của Jay Chou).
+    /// Dùng endpoint dịch công khai của Google (client=gtx, không cần API key); kết quả gốc được chèn lên đầu.
+    private func searchOriginalVersion(_ query: String, token: Int) {
+        guard Self.looksVietnamese(query) else { return }
+        translateToChinese(query) { [weak self] zh in
+            guard let self = self, let zh = zh, !zh.isEmpty, zh != query else { return }
+            InnerTube.shared.search(zh) { [weak self] result in
+                guard let self = self, token == self.searchToken, self.mode == .results,
+                      case .success(let extra) = result else { return }
+                var seen = Set(self.songs.map { $0.videoId })
+                let add = extra.filter { seen.insert($0.videoId).inserted }
+                guard !add.isEmpty else { return }
+                // Bản gốc tiếng Trung lên đầu, phần còn lại giữ nguyên thứ tự cũ.
+                self.songs = Array(add.prefix(8)) + self.songs
+                self.youngSongs = HomeFeed.clean(self.songs, requireYoung: true)
+                self.tableView.reloadData()
+            }
+        }
+    }
+
+    /// Query có chứa chữ cái/dấu tiếng Việt đặc trưng không.
+    private static func looksVietnamese(_ q: String) -> Bool {
+        let marks = "ăâđêôơưáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵĂÂĐÊÔƠƯÁÀẢÃẠẤẦẨẪẬẮẰẲẴẶÉÈẺẼẸẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌỐỒỔỖỘỚỜỞỠỢÚÙỦŨỤỨỪỬỮỰÝỲỶỸỴ"
+        return q.contains(where: { marks.contains($0) })
+    }
+
+    /// Dịch vi→zh-CN qua endpoint translate_a/single của Google.
+    private func translateToChinese(_ text: String, completion: @escaping (String?) -> Void) {
+        var c = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
+        c.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: "vi"),
+            URLQueryItem(name: "tl", value: "zh-CN"),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: text)
+        ]
+        guard let url = c.url else { completion(nil); return }
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            var out: String?
+            if let data = data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [[[Any]]],
+               let segments = json.first {
+                out = segments.compactMap { $0.first as? String }.joined()
+            }
+            DispatchQueue.main.async { completion(out?.isEmpty == false ? out : nil) }
+        }.resume()
+    }
+
+    /// Hỏi Apple bài nào trong kết quả có bản nhạc xúc giác, rồi tách mục "Music Haptics".
+    private func probeHaptics(token: Int) {
+        let candidates = Array(songs.prefix(30))
+        AppleHaptics.supportedSongs(from: candidates) { [weak self] supported in
+            guard let self = self, token == self.hapticsToken, self.mode == .results else { return }
+            // Giữ đúng thứ tự kết quả tìm kiếm.
+            let order = Dictionary(uniqueKeysWithValues: self.songs.enumerated().map { ($0.element.videoId, $0.offset) })
+            self.hapticsSongs = supported.sorted { (order[$0.videoId] ?? 0) < (order[$1.videoId] ?? 0) }
+            self.tableView.reloadData()
+            if self.hapticsOnly {
+                self.messageLabel.text = self.hapticsSongs.isEmpty
+                    ? L("Chưa có bài nào hỗ trợ Music Haptics trong kết quả này.") : nil
+            } else if !self.hapticsSongs.isEmpty {
+                self.messageLabel.text = nil
+            }
+        }
+    }
+
+    /// Thứ tự mục kết quả: Tất cả → Nhạc trẻ → Music Haptics (mục trống tự ẩn).
+    private enum ResultKind { case all, young, haptics }
+
+    private var resultKinds: [ResultKind] {
+        if mode != .results { return [.all] }
+        if hapticsOnly { return [.haptics] }
+        var kinds: [ResultKind] = [.all]
+        if !youngSongs.isEmpty { kinds.append(.young) }
+        if !hapticsSongs.isEmpty { kinds.append(.haptics) }
+        return kinds
+    }
+
+    private var resultsSections: Int {
+        return resultKinds.count
+    }
+
+    private func kind(at section: Int) -> ResultKind {
+        return resultKinds[min(section, resultKinds.count - 1)]
+    }
+
+    private func song(at indexPath: IndexPath) -> Song {
+        if mode == .results {
+            switch kind(at: indexPath.section) {
+            case .all: return songs[indexPath.row]
+            case .young: return youngSongs[indexPath.row]
+            case .haptics: return hapticsSongs[indexPath.row]
+            }
+        }
+        return songs[indexPath.row]
+    }
+
+    private func rowCount(forSection section: Int) -> Int {
+        if mode == .results {
+            switch kind(at: section) {
+            case .all: return songs.count
+            case .young: return youngSongs.count
+            case .haptics: return hapticsSongs.count
+            }
+        }
+        return songs.count
+    }
+
+    // MARK: - Bảng
+
+    func numberOfSections(in tableView: UITableView) -> Int {
+        return resultsSections
+    }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        switch mode {
+        case .results: return rowCount(forSection: section)
+        case .suggestions: return suggestions.count
+        case .recents: return AppSettings.recentSearches.count
+        }
+    }
+
+    func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        return mode == .results ? 66 : 48
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        if mode == .suggestions {
+            let cell = tableView.dequeueReusableCell(withIdentifier: "recent", for: indexPath)
+            Theme.style(cell: cell, grouped: false)
+            glassify(cell)
+            let text = suggestions[indexPath.row]
+            let typed = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let attributed = NSMutableAttributedString(string: text, attributes: [.font: Theme.bold(16), .foregroundColor: Theme.primaryText])
+            if !typed.isEmpty, text.lowercased().hasPrefix(typed.lowercased()) {
+                attributed.addAttributes([.font: Theme.regular(16), .foregroundColor: Theme.secondaryText],
+                                         range: NSRange(location: 0, length: (typed as NSString).length))
+            }
+            cell.textLabel?.attributedText = attributed
+            cell.imageView?.image = Icons.search(18)
+            cell.imageView?.tintColor = Theme.secondaryText
+            return cell
+        }
+        if mode == .recents {
+            let cell = tableView.dequeueReusableCell(withIdentifier: "recent", for: indexPath)
+            Theme.style(cell: cell, grouped: false)
+            glassify(cell)
+            cell.textLabel?.text = AppSettings.recentSearches[indexPath.row]
+            cell.textLabel?.font = Theme.regular(16)
+            cell.imageView?.image = Icons.clock(18)
+            cell.imageView?.tintColor = Theme.secondaryText
+            return cell
+        }
+        let cell = tableView.dequeueReusableCell(withIdentifier: SongCell.reuseId, for: indexPath) as! SongCell
+        let song = song(at: indexPath)
+        cell.configure(song: song, isCurrent: PlayerEngine.shared.currentSong == song)
+        cell.onMore = { [weak self, weak cell] in
+            guard let self = self else { return }
+            SongActions.present(for: song, from: self, sourceView: cell)
+        }
+        return cell
+    }
+
+    /// Dáng kính liquid glass cho ô chữ (gợi ý / tìm gần đây) cho đồng bộ với thẻ bài hát.
+    private func glassify(_ cell: UITableViewCell) {
+        cell.backgroundColor = .clear
+        cell.backgroundView = GlassRowBackdrop()
+        cell.selectedBackgroundView = RowSelectionView()
+    }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        return nil
+    }
+
+    func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        // Kết quả chỉ có 1 mục (toàn bộ / chỉ Nhạc rung) → không cần tiêu đề.
+        if mode == .results {
+            guard resultKinds.count > 1 else { return nil }
+            let kind = self.kind(at: section)
+            if kind == .haptics { return hapticsHeader() }
+            return plainHeader(kind == .young ? L("Nhạc trẻ") : L("Tất cả"))
+        }
+        guard mode == .recents, !AppSettings.recentSearches.isEmpty else { return nil }
+        let container = UIView()
+        container.backgroundColor = Theme.background
+        let label = UILabel()
+        label.text = L("Tìm gần đây")
+        label.font = UIFont.systemFont(ofSize: 22, weight: .bold)
+        label.textColor = Theme.primaryText
+        label.frame = CGRect(x: 16, y: 16, width: 200, height: 28)
+        container.addSubview(label)
+        let clear = UIButton(type: .system)
+        clear.setTitle(L("Xoá"), for: .normal)
+        clear.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        clear.tintColor = Theme.accent
+        clear.frame = CGRect(x: tableView.bounds.width - 76, y: 16, width: 60, height: 32)
+        clear.autoresizingMask = [.flexibleLeftMargin]
+        clear.addTarget(self, action: #selector(clearRecents), for: .touchUpInside)
+        container.addSubview(clear)
+        return container
+    }
+
+    /// Tiêu đề mục thường ("Tất cả", "Nhạc trẻ") - style Apple Music.
+    private func plainHeader(_ title: String) -> UIView {
+        let container = UIView()
+        container.backgroundColor = Theme.background
+        let label = UILabel()
+        label.text = title
+        label.font = UIFont.systemFont(ofSize: 22, weight: .bold)
+        label.textColor = Theme.primaryText
+        label.frame = CGRect(x: 16, y: 16, width: 260, height: 28)
+        label.autoresizingMask = [.flexibleWidth]
+        container.addSubview(label)
+        return container
+    }
+
+    /// Tiêu đề mục "Music Haptics" (icon + mô tả) - style Apple Music.
+    private func hapticsHeader() -> UIView {
+        let container = UIView()
+        container.backgroundColor = Theme.background
+        let icon = UIImageView(image: Icons.sfsymbol("waveform", size: 20) ?? Icons.music(20))
+        icon.tintColor = Theme.accent
+        icon.contentMode = .scaleAspectFit
+        icon.frame = CGRect(x: 16, y: 18, width: 22, height: 22)
+        container.addSubview(icon)
+        let label = UILabel()
+        label.text = L("Music Haptics")
+        label.font = UIFont.systemFont(ofSize: 22, weight: .bold)
+        label.textColor = Theme.primaryText
+        label.frame = CGRect(x: 46, y: 16, width: 260, height: 28)
+        label.autoresizingMask = [.flexibleWidth]
+        container.addSubview(label)
+        let hint = UILabel()
+        hint.text = L("Bài có rung theo nhạc")
+        hint.font = UIFont.systemFont(ofSize: 13)
+        hint.textColor = Theme.secondaryText
+        hint.frame = CGRect(x: 46, y: 38, width: 260, height: 16)
+        hint.autoresizingMask = [.flexibleWidth]
+        container.addSubview(hint)
+        return container
+    }
+
+    func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat { return 0.01 }
+
+    func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? { return UIView() }
+
+    func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        if mode == .results {
+            guard resultKinds.count > 1 else { return 0.01 }
+            return kind(at: section) == .haptics ? 58 : 42
+        }
+        return (mode == .recents && !AppSettings.recentSearches.isEmpty) ? 46 : 0.01
+    }
+
+    @objc private func clearRecents() {
+        AppSettings.recentSearches = []
+        showRecents()
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        if mode == .suggestions {
+            let query = suggestions[indexPath.row]
+            searchBar.text = query
+            searchBar.resignFirstResponder()
+            runSearch(query)
+            return
+        }
+        if mode == .recents {
+            let query = AppSettings.recentSearches[indexPath.row]
+            searchBar.text = query
+            runSearch(query)
+            return
+        }
+        // Mỗi mục phát theo đúng danh sách của nó (Tất cả / Nhạc trẻ / Music Haptics).
+        if mode == .results {
+            switch kind(at: indexPath.section) {
+            case .all: PlayerEngine.shared.play(queue: songs, index: indexPath.row)
+            case .young: PlayerEngine.shared.play(queue: youngSongs, index: indexPath.row)
+            case .haptics: PlayerEngine.shared.play(queue: hapticsSongs, index: indexPath.row)
+            }
+            return
+        }
+        PlayerEngine.shared.play(queue: songs, index: indexPath.row)
+    }
+}
